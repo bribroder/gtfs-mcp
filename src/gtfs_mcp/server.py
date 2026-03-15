@@ -178,9 +178,13 @@ def get_next_train(
         for arr, mins in processed_arrivals[:5]:  # show next 5
             display_mins = max(0, mins)
             route = static_manager.routes.get(arr["route_id"], {}).get("route_short_name", arr["route_id"])
+
+            trip = static_manager.trips.get(arr["trip_id"], {})
+            headsign = trip.get("trip_headsign", "Unknown Destination")
+
             delay = arr["delay"]
             delay_str = f" ({abs(delay)}s {'late' if delay > 0 else 'early'})" if delay != 0 else ""
-            result.append(f"- Line: {route} | Arriving in: {display_mins} minutes{delay_str}")
+            result.append(f"- Line: {route} (bound for {headsign}) | Arriving in: {display_mins} minutes{delay_str}")
 
         return "\n".join(result)
 
