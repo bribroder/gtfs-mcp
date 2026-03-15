@@ -1,7 +1,7 @@
 import sys
 import logging
 from typing import Optional, Tuple, Dict, Any
-from mcp.server.fastmcp import FastMCP
+from fastmcp import FastMCP
 
 from .config import load_config
 from .static_data import GTFSStaticManager
@@ -272,10 +272,7 @@ def main():
     if args.transport == "stdio":
         mcp.run(transport="stdio")
     elif args.transport == "sse":
-        # mcp.run() defaults to uvicorn under the hood for sse
-        mcp.settings.host = args.host
-        mcp.settings.port = args.port
-        mcp.run(transport="sse")
+        mcp.run(transport="sse", host=args.host, port=args.port)
 
 if __name__ == "__main__":
     main()
