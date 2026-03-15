@@ -7,6 +7,9 @@ gtfs_api_url: "https://api.example.com/gtfs"
 
 # GTFS Static Zip file
 gtfs_static_url: "https://api.example.com/gtfs/rail-gtfs-static.zip"
+# (Optional) Path to cache the static GTFS zip file to avoid re-downloading on every startup.
+# Defaults to 'gtfs_static_cache.zip' in the current directory.
+gtfs_static_cache_path: "gtfs_static_cache.zip"
 
 # GTFS Realtime Endpoints
 gtfs_vp_url: "https://api.example.com/gtfs/rail-gtfsrt-vehiclepositions.pb"

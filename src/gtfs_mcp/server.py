@@ -1,6 +1,7 @@
 import sys
 import logging
-from typing import Optional, Tuple, Dict, Any
+import time
+from typing import Optional, Tuple, Dict, Any, List
 from fastmcp import FastMCP
 
 from .config import load_config
@@ -15,12 +16,15 @@ logger = logging.getLogger("gtfs-mcp")
 
 # Initialize managers
 config = load_config()
-static_manager = GTFSStaticManager(config.gtfs_static_url, config.gtfs_api_key)
+static_manager = GTFSStaticManager(
+    config.gtfs_static_url, config.gtfs_api_key, config.gtfs_static_cache_path
+)
 realtime_client = GTFSRealtimeClient(
     config.gtfs_vp_url, config.gtfs_tu_url, config.gtfs_alerts_url, config.gtfs_api_key
 )
-valhalla_client = ValhallaClient(config.valhalla_server_url) if config.routing_engines and "valhalla" in config.routing_engines and config.valhalla_server_url else None
-otp_client = OTPClient(config.otp_server_url) if config.routing_engines and "otp" in config.routing_engines and config.otp_server_url else None
+routing_engines = config.routing_engines or []
+valhalla_client = ValhallaClient(config.valhalla_server_url) if "valhalla" in routing_engines else None
+otp_client = OTPClient(config.otp_server_url) if "otp" in routing_engines else None
 
 # Try loading static data synchronously on startup.
 # This can take a few seconds but ensures the server is ready when running.
@@ -38,11 +42,11 @@ def resolve_transit_stations(origin_lat: float, origin_lon: float, dest_lat: flo
         return None, None
 
     for engine in config.routing_engines:
-        if engine == "valhalla" and valhalla_client:
+        if engine == "valhalla":
             first, last = valhalla_client.get_transit_stations_for_route(origin_lat, origin_lon, dest_lat, dest_lon)
             if first or last:
                 return first, last
-        elif engine == "otp" and otp_client:
+        elif engine == "otp":
             first, last = otp_client.get_transit_stations_for_route(origin_lat, origin_lon, dest_lat, dest_lon)
             if first or last:
                 return first, last
@@ -64,147 +68,141 @@ def list_stations_by_line(line_name: str) -> str:
     station_names = sorted(list({s["stop_name"] for s in stations}))
     return f"Stations on the {line_name} line:\n" + "\n".join(f"- {name}" for name in station_names)
 
+
+def _resolve_stops(
+    origin_station_name: Optional[str], origin_lat: Optional[float], origin_lon: Optional[float],
+    dest_station_name: Optional[str], dest_lat: Optional[float], dest_lon: Optional[float]
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Helper to resolve origin and destination stops from names or coordinates."""
+    origin_stops: List[Dict[str, Any]] = []
+    dest_stops: List[Dict[str, Any]] = []
+
+    # Check if we should use transit routing
+    use_routing_for_origin = origin_lat is not None and origin_lon is not None and not origin_station_name
+    use_routing_for_dest = dest_lat is not None and dest_lon is not None and not dest_station_name
+
+    if use_routing_for_origin or use_routing_for_dest:
+        # Default search locations
+        search_orig_lat: Optional[float] = origin_lat
+        search_orig_lon: Optional[float] = origin_lon
+        search_dest_lat: Optional[float] = dest_lat
+        search_dest_lon: Optional[float] = dest_lon
+
+        # If one part of the location is missing, resolve it from the station name for the router
+        if not use_routing_for_origin and origin_station_name:
+            if stations := static_manager.get_station_by_name(origin_station_name):
+                search_orig_lat, search_orig_lon = stations[0]["stop_lat"], stations[0]["stop_lon"]
+        if not use_routing_for_dest and dest_station_name:
+            if stations := static_manager.get_station_by_name(dest_station_name):
+                search_dest_lat, search_dest_lon = stations[0]["stop_lat"], stations[0]["stop_lon"]
+
+        # Query router if we have both origin and destination coordinates
+        if all(v is not None for v in [search_orig_lat, search_orig_lon, search_dest_lat, search_dest_lon]):
+            first, last = resolve_transit_stations(search_orig_lat, search_orig_lon, search_dest_lat, search_dest_lon)
+            if first and use_routing_for_origin:
+                lat, lon = first.get("lat"), first.get("lon")
+                if lat is not None and lon is not None:
+                    if closest := static_manager.get_closest_station(float(lat), float(lon)):
+                        origin_stops = [closest]
+            if last and use_routing_for_dest:
+                lat, lon = last.get("lat"), last.get("lon")
+                if lat is not None and lon is not None:
+                    if closest := static_manager.get_closest_station(float(lat), float(lon)):
+                        dest_stops = [closest]
+
+    # Fallback for origin if routing wasn't used or failed
+    if not origin_stops:
+        if origin_station_name:
+            origin_stops = static_manager.get_station_by_name(origin_station_name)
+        elif origin_lat is not None and origin_lon is not None:
+            if closest := static_manager.get_closest_station(origin_lat, origin_lon):
+                origin_stops = [closest]
+
+    # Fallback for destination
+    if not dest_stops:
+        if dest_station_name:
+            dest_stops = static_manager.get_station_by_name(dest_station_name)
+        elif dest_lat is not None and dest_lon is not None:
+            if closest := static_manager.get_closest_station(dest_lat, dest_lon):
+                dest_stops = [closest]
+
+    return origin_stops, dest_stops
+
+
+def _filter_arrivals_by_destination(
+    arrivals: List[Dict[str, Any]],
+    origin_stop_ids: List[str],
+    dest_stops: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Filter arrivals to only include trains heading towards the destination."""
+    if not dest_stops:
+        return arrivals
+
+    dest_stop_ids_list = [s["stop_id"] for s in dest_stops]
+    all_dest_stop_ids = set(static_manager.get_all_child_stops(dest_stop_ids_list))
+    origin_stop_ids_set = set(origin_stop_ids)
+
+    valid_arrivals = []
+    for arr in arrivals:
+        trip_id = arr["trip_id"]
+        trip_stops = static_manager.trip_to_stop_sequences.get(trip_id)
+        if not trip_stops:
+            continue
+
+        origin_idx, dest_idx = -1, -1
+        for i, st in enumerate(trip_stops):
+            stop = static_manager.stops.get(st["stop_id"])
+            actual_stop_id = stop.get("parent_station") or st["stop_id"]
+
+            if origin_idx == -1 and actual_stop_id in origin_stop_ids_set:
+                origin_idx = i
+
+            if dest_idx == -1 and actual_stop_id in all_dest_stop_ids:
+                dest_idx = i
+
+        if origin_idx != -1 and dest_idx != -1 and dest_idx > origin_idx:
+            valid_arrivals.append(arr)
+
+    return valid_arrivals
+
 @mcp.tool()
 def get_next_train(
-    origin_station_name: Optional[str] = None,
-    origin_lat: Optional[float] = None,
-    origin_lon: Optional[float] = None,
-    dest_station_name: Optional[str] = None,
-    dest_lat: Optional[float] = None,
-    dest_lon: Optional[float] = None,
+    origin_station_name: Optional[str] = None, origin_lat: Optional[float] = None, origin_lon: Optional[float] = None,
+    dest_station_name: Optional[str] = None, dest_lat: Optional[float] = None, dest_lon: Optional[float] = None,
 ) -> str:
     """
     Find out when the next train bound for a destination will arrive at the origin station.
     You can provide either station names OR gps coordinates (lat/lon) for origin and destination.
     """
-    origin_stops = []
-    dest_stops = []
-
-    # Check if we should use transit routing (if user supplied GPS for *either* origin or dest)
-    use_routing_for_origin = origin_lat is not None and origin_lon is not None and not origin_station_name
-    use_routing_for_dest = dest_lat is not None and dest_lon is not None and not dest_station_name
-
-    if use_routing_for_origin or use_routing_for_dest:
-        # Default transit routing search locations to provided ones
-        search_orig_lat = origin_lat if origin_lat is not None else 0.0
-        search_orig_lon = origin_lon if origin_lon is not None else 0.0
-        search_dest_lat = dest_lat if dest_lat is not None else 0.0
-        search_dest_lon = dest_lon if dest_lon is not None else 0.0
-
-        # If one is missing, try to resolve it via station name to feed to the transit router
-        if not use_routing_for_origin and origin_station_name:
-            stations = static_manager.get_station_by_name(origin_station_name)
-            if stations:
-                search_orig_lat = stations[0]["stop_lat"]
-                search_orig_lon = stations[0]["stop_lon"]
-        if not use_routing_for_dest and dest_station_name:
-            stations = static_manager.get_station_by_name(dest_station_name)
-            if stations:
-                search_dest_lat = stations[0]["stop_lat"]
-                search_dest_lon = stations[0]["stop_lon"]
-
-        # Only query transit router if we have non-zero coordinates for both ends
-        if search_orig_lat != 0.0 and search_dest_lat != 0.0:
-            first, last = resolve_transit_stations(search_orig_lat, search_orig_lon, search_dest_lat, search_dest_lon)
-            if first and use_routing_for_origin:
-                lat = first.get("lat")
-                lon = first.get("lon")
-                if lat is not None and lon is not None:
-                    closest = static_manager.get_closest_station(float(lat), float(lon))
-                    if closest:
-                        origin_stops = [closest]
-            if last and use_routing_for_dest:
-                lat = last.get("lat")
-                lon = last.get("lon")
-                if lat is not None and lon is not None:
-                    closest = static_manager.get_closest_station(float(lat), float(lon))
-                    if closest:
-                        dest_stops = [closest]
-
-    # Fallback for origin if transit routing wasn't used or failed
-    if not origin_stops:
-        if origin_station_name:
-            origin_stops = static_manager.get_station_by_name(origin_station_name)
-        elif origin_lat is not None and origin_lon is not None:
-            closest = static_manager.get_closest_station(origin_lat, origin_lon)
-            if closest:
-                origin_stops = [closest]
-
-    # Fallback for dest if transit routing wasn't used or failed
-    if not dest_stops:
-        if dest_station_name:
-            dest_stops = static_manager.get_station_by_name(dest_station_name)
-        elif dest_lat is not None and dest_lon is not None:
-            closest = static_manager.get_closest_station(dest_lat, dest_lon)
-            if closest:
-                dest_stops = [closest]
+    origin_stops, dest_stops = _resolve_stops(
+        origin_station_name, origin_lat, origin_lon, dest_station_name, dest_lat, dest_lon
+    )
 
     if not origin_stops:
         return "Could not resolve origin station. Please provide a valid station name or coordinates."
 
     origin_stop_ids = [s["stop_id"] for s in origin_stops]
-    origin_stop_ids = static_manager.get_all_child_stops(origin_stop_ids)
+    all_origin_stop_ids = static_manager.get_all_child_stops(origin_stop_ids)
 
     try:
-        # Fetch arrivals
-        arrivals = realtime_client.get_next_train_arrivals(origin_stop_ids)
+        arrivals = realtime_client.get_next_train_arrivals(all_origin_stop_ids)
         if not arrivals:
-            names = [s['stop_name'] for s in origin_stops]
-            return f"No upcoming arrivals found for origin station(s): {names}"
+            names = sorted({s['stop_name'] for s in origin_stops})
+            return f"No upcoming arrivals found for origin station(s): {', '.join(names)}"
 
-        import time
         now = int(time.time())
 
-        # Filter trains to only those heading towards the destination
-        if dest_stops:
-            dest_stop_ids = [s["stop_id"] for s in dest_stops]
-            dest_stop_ids = set(static_manager.get_all_child_stops(dest_stop_ids))
-
-            valid_arrivals = []
-            for arr in arrivals:
-                trip_id = arr["trip_id"]
-                trip = static_manager.trips.get(trip_id)
-                if not trip:
-                    continue
-
-                # We need to check if the destination stop is in this trip's stop times
-                # And it must be AFTER the origin stop
-                trip_stops = []
-                for st in static_manager.stop_times:
-                    if st["trip_id"] == trip_id:
-                        trip_stops.append(st)
-
-                # Sort by stop_sequence
-                trip_stops.sort(key=lambda x: int(x["stop_sequence"]))
-
-                # Check if dest is after origin
-                origin_idx = -1
-                dest_idx = -1
-                for i, st in enumerate(trip_stops):
-                    # Also handle parent stations if applicable
-                    stop = static_manager.stops.get(st["stop_id"])
-                    actual_stop_id = st["stop_id"]
-                    if stop and stop.get("parent_station"):
-                        actual_stop_id = stop["parent_station"]
-
-                    if actual_stop_id in origin_stop_ids or st["stop_id"] in origin_stop_ids:
-                        origin_idx = i
-
-                    if actual_stop_id in dest_stop_ids or st["stop_id"] in dest_stop_ids:
-                        dest_idx = i
-
-                if origin_idx != -1 and dest_idx != -1 and dest_idx > origin_idx:
-                    valid_arrivals.append(arr)
-
-            arrivals = valid_arrivals
+        arrivals = _filter_arrivals_by_destination(arrivals, all_origin_stop_ids, dest_stops)
 
         if not arrivals:
-            names = [s['stop_name'] for s in origin_stops]
-            dest_names = [s['stop_name'] for s in dest_stops] if dest_stops else []
-            return f"No upcoming arrivals found for origin station(s): {names} bound for destination: {dest_names}"
+            origin_names = sorted({s['stop_name'] for s in origin_stops})
+            dest_names = sorted({s['stop_name'] for s in dest_stops}) if dest_stops else []
+            if dest_names:
+                return f"No upcoming arrivals found for {', '.join(origin_names)} bound for {', '.join(dest_names)}"
+            return f"No upcoming arrivals found for {', '.join(origin_names)}"
 
-        names = [s['stop_name'] for s in origin_stops]
-        result = [f"Upcoming trains at {names}:"]
+        origin_names = sorted({s['stop_name'] for s in origin_stops})
+        result = [f"Upcoming trains at {', '.join(origin_names)}:"]
 
         for arr in arrivals[:5]:  # show next 5
             arr_time = arr["arrival_time"]
@@ -230,11 +228,9 @@ def check_service_alerts(line_name: Optional[str] = None, station_name: Optional
     stop_ids = []
 
     if line_name:
-        for route in static_manager.routes.values():
-            if route["route_short_name"].lower() == line_name.lower() or \
-               line_name.lower() in route["route_long_name"].lower():
-                target_route_id = route["route_id"]
-                break
+        route = static_manager.get_route_by_name(line_name)
+        if route:
+            target_route_id = route["route_id"]
 
     if station_name:
         stations = static_manager.get_station_by_name(station_name)

@@ -54,6 +54,7 @@ The server requires a `config.yaml` file in the root directory to know where to 
    gtfs_api_key: "YOUR_WMATA_API_KEY"
    gtfs_api_url: "https://api.wmata.com/gtfs"
    gtfs_static_url: "https://api.wmata.com/gtfs/rail-gtfs-static.zip"
+   gtfs_static_cache_path: "gtfs_static_cache.zip"
    gtfs_vp_url: "https://api.wmata.com/gtfs/rail-gtfsrt-vehiclepositions.pb"
    gtfs_tu_url: "https://api.wmata.com/gtfs/rail-gtfsrt-tripupdates.pb"
    gtfs_alerts_url: "https://api.wmata.com/gtfs/rail-gtfsrt-alerts.pb"
@@ -96,8 +97,4 @@ To configure this for Claude Desktop, add the following to your `claude_desktop_
 
 ### SSE / Streamable HTTP Mode (HTTP / Remote)
 Run the server exposing HTTP Server-Sent Events or Streamable HTTP on a specific port:
-```bash
-uv run gtfs-mcp --transport sse --host 0.0.0.0 --port 8000
-# OR
-uv run gtfs-mcp --transport streamable-http --host 0.0.0.0 --port 8000
-```
+```ba

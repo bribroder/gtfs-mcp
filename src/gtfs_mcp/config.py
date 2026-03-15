@@ -8,6 +8,7 @@ class AppConfig(BaseSettings):
     gtfs_api_url: str = Field(default="https://api.example.com/gtfs")
 
     gtfs_static_url: str = Field(default="https://api.example.com/gtfs/rail-gtfs-static.zip")
+    gtfs_static_cache_path: str = Field(default="gtfs_static_cache.zip")
     gtfs_vp_url: str = Field(default="https://api.example.com/gtfs/rail-gtfsrt-vehiclepositions.pb")
     gtfs_tu_url: str = Field(default="https://api.example.com/gtfs/rail-gtfsrt-tripupdates.pb")
     gtfs_alerts_url: str = Field(default="https://api.example.com/gtfs/rail-gtfsrt-alerts.pb")

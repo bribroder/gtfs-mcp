@@ -1,6 +1,7 @@
 import csv
 import io
 import math
+import os
 import zipfile
 from collections import defaultdict
 from typing import Dict, List, Optional, Set
@@ -8,15 +9,17 @@ from typing import Dict, List, Optional, Set
 import httpx
 
 class GTFSStaticManager:
-    def __init__(self, static_url: str, api_key: str):
+    def __init__(self, static_url: str, api_key: str, cache_path: str = "gtfs_static_cache.zip"):
         self.static_url = static_url
         self.api_key = api_key
+        self.cache_path = cache_path
 
         # In-memory datasets
         self.stops: Dict[str, Dict] = {}
         self.routes: Dict[str, Dict] = {}
         self.trips: Dict[str, Dict] = {}
         self.stop_times: List[Dict] = []
+        self.trip_to_stop_sequences: Dict[str, List[Dict]] = defaultdict(list)
 
         # Mappings
         self.route_stops: Dict[str, Set[str]] = defaultdict(set)
@@ -24,21 +27,36 @@ class GTFSStaticManager:
         self.parent_to_children: Dict[str, List[str]] = defaultdict(list)
 
     def load(self):
-        print(f"Downloading GTFS static data from {self.static_url}...")
-        headers = {}
-        if self.api_key:
-            headers["api_key"] = self.api_key
+        if os.path.exists(self.cache_path):
+            print(f"Loading GTFS static data from local cache: {self.cache_path}")
+            with zipfile.ZipFile(self.cache_path) as z:
+                self._parse_routes(z)
+                self._parse_stops(z)
+                self._parse_trips(z)
+                self._parse_stop_times(z)
+        else:
+            print(f"Downloading GTFS static data from {self.static_url}...")
+            headers = {}
+            if self.api_key:
+                headers["api_key"] = self.api_key
 
-        with httpx.Client() as client:
-            response = client.get(self.static_url, headers=headers, follow_redirects=True)
-            response.raise_for_status()
+            with httpx.Client() as client:
+                response = client.get(self.static_url, headers=headers, follow_redirects=True)
+                response.raise_for_status()
 
-        print("Parsing GTFS static data...")
-        with zipfile.ZipFile(io.BytesIO(response.content)) as z:
-            self._parse_routes(z)
-            self._parse_stops(z)
-            self._parse_trips(z)
-            self._parse_stop_times(z)
+            cache_dir = os.path.dirname(self.cache_path)
+            if cache_dir:
+                os.makedirs(cache_dir, exist_ok=True)
+
+            with open(self.cache_path, "wb") as f:
+                f.write(response.content)
+
+            print(f"Saved and parsing GTFS static data from: {self.cache_path}")
+            with zipfile.ZipFile(self.cache_path) as z:
+                self._parse_routes(z)
+                self._parse_stops(z)
+                self._parse_trips(z)
+                self._parse_stop_times(z)
 
         self._build_indexes()
         print(f"Loaded {len(self.stops)} stops, {len(self.routes)} routes.")
@@ -94,9 +112,12 @@ class GTFSStaticManager:
         self.stop_times = self._parse_csv_file(z, "stop_times.txt")
 
     def _build_indexes(self):
+        # Build route_stops index and trip_to_stop_sequences from stop_times
         for st in self.stop_times:
             trip_id = st["trip_id"]
             stop_id = st["stop_id"]
+
+            # Build route_stops index
             trip = self.trips.get(trip_id)
             if trip:
                 route_id = trip["route_id"]
@@ -106,19 +127,36 @@ class GTFSStaticManager:
                     stop_id = stop["parent_station"]
                 self.route_stops[route_id].add(stop_id)
 
+            # Build trip_to_stop_sequences index
+            try:
+                st['stop_sequence'] = int(st['stop_sequence'])
+                self.trip_to_stop_sequences[trip_id].append(st)
+            except (ValueError, KeyError):
+                continue # Skip malformed stop_times
+
+        # Sort the stop sequences for each trip
+        for trip_id in self.trip_to_stop_sequences:
+            self.trip_to_stop_sequences[trip_id].sort(key=lambda x: x['stop_sequence'])
+
+        # Free up memory as self.stop_times is now indexed in trip_to_stop_sequences
+        self.stop_times = []
+
+    def get_route_by_name(self, name: str) -> Optional[Dict]:
+        """Find a route by its short or long name."""
+        name_lower = name.lower()
+        for route in self.routes.values():
+            if route["route_short_name"].lower() == name_lower or \
+               name_lower in route["route_long_name"].lower():
+                return route
+        return None
+
     def get_stations_by_route(self, route_short_name: str) -> List[Dict]:
         """Find stations for a route (e.g., 'Red', 'Blue')."""
-        target_route_id = None
-        for route in self.routes.values():
-            if route["route_short_name"].lower() == route_short_name.lower() or \
-               route_short_name.lower() in route["route_long_name"].lower():
-                target_route_id = route["route_id"]
-                break
-
-        if not target_route_id:
+        route = self.get_route_by_name(route_short_name)
+        if not route:
             return []
 
-        stop_ids = self.route_stops.get(target_route_id, set())
+        stop_ids = self.route_stops.get(route["route_id"], set())
 
         stations = []
         for sid in stop_ids:
