@@ -1,4 +1,5 @@
 import yaml
+from typing import List
 from pydantic_settings import BaseSettings
 from pydantic import Field
 
@@ -11,7 +12,9 @@ class AppConfig(BaseSettings):
     gtfs_tu_url: str = Field(default="https://api.example.com/gtfs/rail-gtfsrt-tripupdates.pb")
     gtfs_alerts_url: str = Field(default="https://api.example.com/gtfs/rail-gtfsrt-alerts.pb")
 
+    routing_engines: List[str] = Field(default_factory=lambda: ["valhalla", "otp"])
     valhalla_server_url: str = Field(default="http://localhost:8002")
+    otp_server_url: str = Field(default="http://localhost:8080/otp/routers/default")
 
 def load_config(path: str = "config.yaml") -> AppConfig:
     try:

@@ -13,5 +13,11 @@ gtfs_vp_url: "https://api.example.com/gtfs/rail-gtfsrt-vehiclepositions.pb"
 gtfs_tu_url: "https://api.example.com/gtfs/rail-gtfsrt-tripupdates.pb"
 gtfs_alerts_url: "https://api.example.com/gtfs/rail-gtfsrt-alerts.pb"
 
-# Valhalla Routing Engine Server
+# Transit Routing Engines
+# You can list engines in order of preference. Available engines: "valhalla", "otp"
+routing_engines:
+  - "valhalla"
+  - "otp"
+
 valhalla_server_url: "http://localhost:8002"
+otp_server_url: "http://localhost:8080/otp/routers/default"
