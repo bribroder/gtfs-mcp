@@ -10,7 +10,7 @@ This MCP server provides intelligent tools to list transit stations by line, che
 - **GTFS Static**: Parses GTFS static zips into memory on startup (handling `stops`, `routes`, `trips`, `stop_times`) to resolve human-readable station names to GTFS IDs.
 - **GTFS Realtime**: Uses `gtfs-realtime-bindings` to parse Protocol Buffer feeds for Trip Updates and Alerts.
 - **Transit Routing Engines**: Takes GPS coordinates (origin/destination) and queries a routing engine like Valhalla (`/route?costing=transit`) or OpenTripPlanner (`/plan`) to identify the optimal starting and ending transit stops. The server supports configuring a fallback list of routing engines to ensure high availability.
-- **Dual Transport Modes**: Supports standard MCP `stdio` mode (for local LLM clients like Claude Desktop) and `sse` (HTTP Server-Sent Events) mode.
+- **Multiple Transport Modes**: Supports standard MCP `stdio` mode (for local LLM clients like Claude Desktop), `sse` (HTTP Server-Sent Events) mode, and `streamable-http` mode.
 
 ## Available Tools
 
@@ -94,8 +94,10 @@ To configure this for Claude Desktop, add the following to your `claude_desktop_
 }
 ```
 
-### SSE Mode (HTTP / Remote)
-Run the server exposing HTTP Server-Sent Events on a specific port:
+### SSE / Streamable HTTP Mode (HTTP / Remote)
+Run the server exposing HTTP Server-Sent Events or Streamable HTTP on a specific port:
 ```bash
 uv run gtfs-mcp --transport sse --host 0.0.0.0 --port 8000
+# OR
+uv run gtfs-mcp --transport streamable-http --host 0.0.0.0 --port 8000
 ```

@@ -263,9 +263,9 @@ def check_service_alerts(line_name: Optional[str] = None, station_name: Optional
 def main():
     import argparse
     parser = argparse.ArgumentParser(description="GTFS MCP Server")
-    parser.add_argument("--transport", choices=["stdio", "sse"], default="stdio", help="Transport mode")
-    parser.add_argument("--host", default="0.0.0.0", help="Host for SSE transport")
-    parser.add_argument("--port", type=int, default=8000, help="Port for SSE transport")
+    parser.add_argument("--transport", choices=["stdio", "sse", "streamable-http"], default="stdio", help="Transport mode")
+    parser.add_argument("--host", default="0.0.0.0", help="Host for HTTP/SSE transport")
+    parser.add_argument("--port", type=int, default=8000, help="Port for HTTP/SSE transport")
 
     args = parser.parse_args()
 
@@ -273,6 +273,8 @@ def main():
         mcp.run(transport="stdio")
     elif args.transport == "sse":
         mcp.run(transport="sse", host=args.host, port=args.port)
+    elif args.transport == "streamable-http":
+        mcp.run(transport="streamable-http", host=args.host, port=args.port)
 
 if __name__ == "__main__":
     main()
