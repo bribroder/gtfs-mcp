@@ -1,0 +1,27 @@
+[project]
+name = "gtfs-mcp"
+version = "0.1.0"
+description = "MCP server for GTFS Realtime and Valhalla integration"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "gtfs-realtime-bindings>=2.0.0",
+    "httpx>=0.28.1",
+    "mcp[cli]>=1.2.1",
+    "protobuf>=4.0.0",
+    "pyyaml>=6.0.2",
+    "pydantic-settings>=2.8.0",
+]
+
+[project.scripts]
+gtfs-mcp = "gtfs_mcp.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.408",
+    "ruff>=0.15.6",
+]
