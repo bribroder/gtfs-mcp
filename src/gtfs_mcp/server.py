@@ -1,13 +1,12 @@
 import sys
 import logging
-from typing import Optional, Tuple, Dict, Any
-from mcp.server.fastmcp import FastMCP
+from typing import Optional
+from fastmcp import FastMCP
 
 from .config import load_config
 from .static_data import GTFSStaticManager
 from .realtime import GTFSRealtimeClient
-from .valhalla import ValhallaClient
-from .otp import OTPClient
+from .csa import CSA
 
 # Setup logging
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
@@ -19,38 +18,18 @@ static_manager = GTFSStaticManager(config.gtfs_static_url, config.gtfs_api_key)
 realtime_client = GTFSRealtimeClient(
     config.gtfs_vp_url, config.gtfs_tu_url, config.gtfs_alerts_url, config.gtfs_api_key
 )
-valhalla_client = ValhallaClient(config.valhalla_server_url) if config.routing_engines and "valhalla" in config.routing_engines and config.valhalla_server_url else None
-otp_client = OTPClient(config.otp_server_url) if config.routing_engines and "otp" in config.routing_engines and config.otp_server_url else None
 
 # Try loading static data synchronously on startup.
 # This can take a few seconds but ensures the server is ready when running.
 try:
     static_manager.load()
+    csa_router = CSA(static_manager)
 except Exception as e:
     logger.error(f"Failed to load static GTFS data: {e}")
+    csa_router = None
 
 # Create the MCP server
 mcp = FastMCP("gtfs-mcp")
-
-def resolve_transit_stations(origin_lat: float, origin_lon: float, dest_lat: float, dest_lon: float) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """Iterates through configured routing engines to find transit optimal stations."""
-    if not config.routing_engines:
-        return None, None
-
-    for engine in config.routing_engines:
-        if engine == "valhalla" and valhalla_client:
-            first, last = valhalla_client.get_transit_stations_for_route(origin_lat, origin_lon, dest_lat, dest_lon)
-            if first or last:
-                return first, last
-        elif engine == "otp" and otp_client:
-            first, last = otp_client.get_transit_stations_for_route(origin_lat, origin_lon, dest_lat, dest_lon)
-            if first or last:
-                return first, last
-        else:
-            logger.warning(f"Unknown routing engine configured: {engine}")
-
-    return None, None
-
 
 @mcp.tool()
 def list_stations_by_line(line_name: str) -> str:
@@ -80,64 +59,21 @@ def get_next_train(
     origin_stops = []
     dest_stops = []
 
-    # Check if we should use transit routing (if user supplied GPS for *either* origin or dest)
-    use_routing_for_origin = origin_lat is not None and origin_lon is not None and not origin_station_name
-    use_routing_for_dest = dest_lat is not None and dest_lon is not None and not dest_station_name
+    # Resolve origin
+    if origin_station_name:
+        origin_stops = static_manager.get_station_by_name(origin_station_name)
+    elif origin_lat is not None and origin_lon is not None:
+        closest = static_manager.get_closest_station(origin_lat, origin_lon)
+        if closest:
+            origin_stops = [closest]
 
-    if use_routing_for_origin or use_routing_for_dest:
-        # Default transit routing search locations to provided ones
-        search_orig_lat = origin_lat if origin_lat is not None else 0.0
-        search_orig_lon = origin_lon if origin_lon is not None else 0.0
-        search_dest_lat = dest_lat if dest_lat is not None else 0.0
-        search_dest_lon = dest_lon if dest_lon is not None else 0.0
-
-        # If one is missing, try to resolve it via station name to feed to the transit router
-        if not use_routing_for_origin and origin_station_name:
-            stations = static_manager.get_station_by_name(origin_station_name)
-            if stations:
-                search_orig_lat = stations[0]["stop_lat"]
-                search_orig_lon = stations[0]["stop_lon"]
-        if not use_routing_for_dest and dest_station_name:
-            stations = static_manager.get_station_by_name(dest_station_name)
-            if stations:
-                search_dest_lat = stations[0]["stop_lat"]
-                search_dest_lon = stations[0]["stop_lon"]
-
-        # Only query transit router if we have non-zero coordinates for both ends
-        if search_orig_lat != 0.0 and search_dest_lat != 0.0:
-            first, last = resolve_transit_stations(search_orig_lat, search_orig_lon, search_dest_lat, search_dest_lon)
-            if first and use_routing_for_origin:
-                lat = first.get("lat")
-                lon = first.get("lon")
-                if lat is not None and lon is not None:
-                    closest = static_manager.get_closest_station(float(lat), float(lon))
-                    if closest:
-                        origin_stops = [closest]
-            if last and use_routing_for_dest:
-                lat = last.get("lat")
-                lon = last.get("lon")
-                if lat is not None and lon is not None:
-                    closest = static_manager.get_closest_station(float(lat), float(lon))
-                    if closest:
-                        dest_stops = [closest]
-
-    # Fallback for origin if transit routing wasn't used or failed
-    if not origin_stops:
-        if origin_station_name:
-            origin_stops = static_manager.get_station_by_name(origin_station_name)
-        elif origin_lat is not None and origin_lon is not None:
-            closest = static_manager.get_closest_station(origin_lat, origin_lon)
-            if closest:
-                origin_stops = [closest]
-
-    # Fallback for dest if transit routing wasn't used or failed
-    if not dest_stops:
-        if dest_station_name:
-            dest_stops = static_manager.get_station_by_name(dest_station_name)
-        elif dest_lat is not None and dest_lon is not None:
-            closest = static_manager.get_closest_station(dest_lat, dest_lon)
-            if closest:
-                dest_stops = [closest]
+    # Resolve destination
+    if dest_station_name:
+        dest_stops = static_manager.get_station_by_name(dest_station_name)
+    elif dest_lat is not None and dest_lon is not None:
+        closest = static_manager.get_closest_station(dest_lat, dest_lon)
+        if closest:
+            dest_stops = [closest]
 
     if not origin_stops:
         return "Could not resolve origin station. Please provide a valid station name or coordinates."
@@ -153,12 +89,25 @@ def get_next_train(
             return f"No upcoming arrivals found for origin station(s): {names}"
 
         import time
-        now = int(time.time())
 
         # Filter trains to only those heading towards the destination
         if dest_stops:
             dest_stop_ids = [s["stop_id"] for s in dest_stops]
             dest_stop_ids = set(static_manager.get_all_child_stops(dest_stop_ids))
+
+            valid_route_ids = set()
+            valid_direction_ids = set()
+
+            # Use pCSA to find the Pareto-optimal paths
+            if csa_router:
+                start_time = csa_router.get_current_seconds()
+                optimal_connections = csa_router.plan_route_profile(set(origin_stop_ids), dest_stop_ids, start_time)
+
+                for conn in optimal_connections:
+                    first_leg_trip = static_manager.trips.get(conn.trip_id)
+                    if first_leg_trip:
+                        valid_route_ids.add(first_leg_trip["route_id"])
+                        valid_direction_ids.add(first_leg_trip["direction_id"])
 
             valid_arrivals = []
             for arr in arrivals:
@@ -167,7 +116,13 @@ def get_next_train(
                 if not trip:
                     continue
 
-                # We need to check if the destination stop is in this trip's stop times
+                # Fast path: If pCSA found routes, filter by the matching routes and directions
+                if valid_route_ids and valid_direction_ids:
+                    if trip["route_id"] in valid_route_ids and trip["direction_id"] in valid_direction_ids:
+                        valid_arrivals.append(arr)
+                    continue
+
+                # Fallback: We need to check if the destination stop is in this trip's stop times
                 # And it must be AFTER the origin stop
                 trip_stops = []
                 for st in static_manager.stop_times:
@@ -198,7 +153,20 @@ def get_next_train(
 
             arrivals = valid_arrivals
 
-        if not arrivals:
+        now = int(time.time())
+
+        # Pre-calculate minutes and filter out trains that have already passed by more than 1 minute
+        processed_arrivals = []
+        for arr in arrivals:
+            arr_time = arr["arrival_time"]
+            mins = int((arr_time - now) / 60)
+            if mins >= -1:
+                processed_arrivals.append((arr, mins))
+
+        # Sort by minutes
+        processed_arrivals.sort(key=lambda x: x[1])
+
+        if not processed_arrivals:
             names = [s['stop_name'] for s in origin_stops]
             dest_names = [s['stop_name'] for s in dest_stops] if dest_stops else []
             return f"No upcoming arrivals found for origin station(s): {names} bound for destination: {dest_names}"
@@ -206,13 +174,16 @@ def get_next_train(
         names = [s['stop_name'] for s in origin_stops]
         result = [f"Upcoming trains at {names}:"]
 
-        for arr in arrivals[:5]:  # show next 5
-            arr_time = arr["arrival_time"]
-            mins = max(0, int((arr_time - now) / 60))
+        for arr, mins in processed_arrivals[:5]:  # show next 5
+            display_mins = max(0, mins)
             route = static_manager.routes.get(arr["route_id"], {}).get("route_short_name", arr["route_id"])
+
+            trip = static_manager.trips.get(arr["trip_id"], {})
+            headsign = trip.get("trip_headsign", "Unknown Destination")
+
             delay = arr["delay"]
             delay_str = f" ({abs(delay)}s {'late' if delay > 0 else 'early'})" if delay != 0 else ""
-            result.append(f"- Line: {route} | Arriving in: {mins} minutes{delay_str}")
+            result.append(f"- Line: {route} (bound for {headsign}) | Arriving in: {display_mins} minutes{delay_str}")
 
         return "\n".join(result)
 
@@ -263,19 +234,18 @@ def check_service_alerts(line_name: Optional[str] = None, station_name: Optional
 def main():
     import argparse
     parser = argparse.ArgumentParser(description="GTFS MCP Server")
-    parser.add_argument("--transport", choices=["stdio", "sse"], default="stdio", help="Transport mode")
-    parser.add_argument("--host", default="0.0.0.0", help="Host for SSE transport")
-    parser.add_argument("--port", type=int, default=8000, help="Port for SSE transport")
+    parser.add_argument("--transport", choices=["stdio", "sse", "streamable-http"], default="stdio", help="Transport mode")
+    parser.add_argument("--host", default="0.0.0.0", help="Host for HTTP/SSE transport")
+    parser.add_argument("--port", type=int, default=8000, help="Port for HTTP/SSE transport")
 
     args = parser.parse_args()
 
     if args.transport == "stdio":
         mcp.run(transport="stdio")
     elif args.transport == "sse":
-        # mcp.run() defaults to uvicorn under the hood for sse
-        mcp.settings.host = args.host
-        mcp.settings.port = args.port
-        mcp.run(transport="sse")
+        mcp.run(transport="sse", host=args.host, port=args.port)
+    elif args.transport == "streamable-http":
+        mcp.run(transport="streamable-http", host=args.host, port=args.port)
 
 if __name__ == "__main__":
     main()
