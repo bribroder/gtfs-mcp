@@ -19,8 +19,8 @@ static_manager = GTFSStaticManager(config.gtfs_static_url, config.gtfs_api_key)
 realtime_client = GTFSRealtimeClient(
     config.gtfs_vp_url, config.gtfs_tu_url, config.gtfs_alerts_url, config.gtfs_api_key
 )
-valhalla_client = ValhallaClient(config.valhalla_server_url)
-otp_client = OTPClient(config.otp_server_url)
+valhalla_client = ValhallaClient(config.valhalla_server_url) if config.routing_engines and "valhalla" in config.routing_engines and config.valhalla_server_url else None
+otp_client = OTPClient(config.otp_server_url) if config.routing_engines and "otp" in config.routing_engines and config.otp_server_url else None
 
 # Try loading static data synchronously on startup.
 # This can take a few seconds but ensures the server is ready when running.
@@ -34,12 +34,15 @@ mcp = FastMCP("gtfs-mcp")
 
 def resolve_transit_stations(origin_lat: float, origin_lon: float, dest_lat: float, dest_lon: float) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Iterates through configured routing engines to find transit optimal stations."""
+    if not config.routing_engines:
+        return None, None
+
     for engine in config.routing_engines:
-        if engine == "valhalla":
+        if engine == "valhalla" and valhalla_client:
             first, last = valhalla_client.get_transit_stations_for_route(origin_lat, origin_lon, dest_lat, dest_lon)
             if first or last:
                 return first, last
-        elif engine == "otp":
+        elif engine == "otp" and otp_client:
             first, last = otp_client.get_transit_stations_for_route(origin_lat, origin_lon, dest_lat, dest_lon)
             if first or last:
                 return first, last

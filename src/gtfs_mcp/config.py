@@ -1,7 +1,7 @@
 import yaml
-from typing import List
+from typing import List, Optional
 from pydantic_settings import BaseSettings
-from pydantic import Field
+from pydantic import Field, model_validator
 
 class AppConfig(BaseSettings):
     gtfs_api_key: str = Field(default="")
@@ -12,9 +12,18 @@ class AppConfig(BaseSettings):
     gtfs_tu_url: str = Field(default="https://api.example.com/gtfs/rail-gtfsrt-tripupdates.pb")
     gtfs_alerts_url: str = Field(default="https://api.example.com/gtfs/rail-gtfsrt-alerts.pb")
 
-    routing_engines: List[str] = Field(default_factory=lambda: ["valhalla", "otp"])
-    valhalla_server_url: str = Field(default="http://localhost:8002")
-    otp_server_url: str = Field(default="http://localhost:8080/otp/routers/default")
+    routing_engines: Optional[List[str]] = Field(default=None)
+    valhalla_server_url: Optional[str] = Field(default=None)
+    otp_server_url: Optional[str] = Field(default=None)
+
+    @model_validator(mode="after")
+    def check_routing_engine_urls(self):
+        if self.routing_engines:
+            for engine in self.routing_engines:
+                url_attr = f"{engine}_server_url"
+                if not getattr(self, url_attr, None):
+                    raise ValueError(f"{engine}_server_url must be defined if '{engine}' is in routing_engines")
+        return self
 
 def load_config(path: str = "config.yaml") -> AppConfig:
     try:
