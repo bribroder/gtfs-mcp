@@ -154,43 +154,13 @@ def get_next_train(
 
             arrivals = valid_arrivals
 
-        import datetime
-
-        def _get_minutes_until(arr_time_val) -> int:
-            """Handles string 'HH:MM:SS', seconds since midnight, and unix timestamps."""
-            if isinstance(arr_time_val, str):
-                parts = arr_time_val.split(':')
-                if len(parts) == 3:
-                    h, m, s = map(int, parts)
-                    arr_sec = h * 3600 + m * 60 + s
-                    curr_time = datetime.datetime.now()
-                    now_sec = curr_time.hour * 3600 + curr_time.minute * 60 + curr_time.second
-
-                    # Handle trips wrapping past midnight
-                    if arr_sec < now_sec and now_sec > 20 * 3600 and arr_sec < 4 * 3600:
-                        arr_sec += 24 * 3600
-                    return int((arr_sec - now_sec) / 60)
-
-            # If it's an integer representing Unix epoch
-            if isinstance(arr_time_val, (int, float)) and arr_time_val > 1000000000:
-                return int((arr_time_val - time.time()) / 60)
-
-            # If it's an integer representing seconds since midnight
-            if isinstance(arr_time_val, (int, float)):
-                curr_time = datetime.datetime.now()
-                now_sec = curr_time.hour * 3600 + curr_time.minute * 60 + curr_time.second
-
-                # Handle trips wrapping past midnight
-                if arr_time_val < now_sec and now_sec > 20 * 3600 and arr_time_val < 4 * 3600:
-                    arr_time_val += 24 * 3600
-                return int((arr_time_val - now_sec) / 60)
-
-            return 0
+        now = int(time.time())
 
         # Pre-calculate minutes and filter out trains that have already passed by more than 1 minute
         processed_arrivals = []
         for arr in arrivals:
-            mins = _get_minutes_until(arr["arrival_time"])
+            arr_time = arr["arrival_time"]
+            mins = int((arr_time - now) / 60)
             if mins >= -1:
                 processed_arrivals.append((arr, mins))
 
