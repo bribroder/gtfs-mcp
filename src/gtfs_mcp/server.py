@@ -98,14 +98,13 @@ def get_next_train(
             valid_route_ids = set()
             valid_direction_ids = set()
 
-            # Use CSA to find the optimal path
+            # Use pCSA to find the Pareto-optimal paths
             if csa_router:
                 start_time = csa_router.get_current_seconds()
-                path = csa_router.plan_route(set(origin_stop_ids), dest_stop_ids, start_time)
-                if path and len(path) > 0:
-                    # Look at the first leg of the journey
-                    first_leg_trip_id = path[0].trip_id
-                    first_leg_trip = static_manager.trips.get(first_leg_trip_id)
+                optimal_connections = csa_router.plan_route_profile(set(origin_stop_ids), dest_stop_ids, start_time)
+
+                for conn in optimal_connections:
+                    first_leg_trip = static_manager.trips.get(conn.trip_id)
                     if first_leg_trip:
                         valid_route_ids.add(first_leg_trip["route_id"])
                         valid_direction_ids.add(first_leg_trip["direction_id"])
@@ -117,7 +116,7 @@ def get_next_train(
                 if not trip:
                     continue
 
-                # Fast path: If CSA found a route, filter by the matching route and direction
+                # Fast path: If pCSA found routes, filter by the matching routes and directions
                 if valid_route_ids and valid_direction_ids:
                     if trip["route_id"] in valid_route_ids and trip["direction_id"] in valid_direction_ids:
                         valid_arrivals.append(arr)

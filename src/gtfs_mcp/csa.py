@@ -1,5 +1,5 @@
 import datetime
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Set, Tuple
 
 class Connection:
     __slots__ = ['dep_stop', 'arr_stop', 'dep_time', 'arr_time', 'trip_id']
@@ -59,79 +59,90 @@ class CSA:
 
                 conns.append(Connection(dep_stop, arr_stop, dep_time, arr_time, trip_id))
 
-        self.connections = sorted(conns, key=lambda c: c.dep_time)
-        print(f"Built {len(self.connections)} connections.")
+        # Sort descending by departure time for Profile CSA
+        self.connections = sorted(conns, key=lambda c: c.dep_time, reverse=True)
+        print(f"Built {len(self.connections)} connections (sorted descending).")
 
     def get_current_seconds(self) -> int:
         now = datetime.datetime.now()
         return now.hour * 3600 + now.minute * 60 + now.second
 
-    def plan_route(self, origin_stops: Set[str], dest_stops: Set[str], start_time: int, max_window_seconds: int = 3600) -> Optional[List[Connection]]:
+    def plan_route_profile(self, origin_stops: Set[str], dest_stops: Set[str], start_time: int, max_window_seconds: int = 3600) -> List[Connection]:
         """
-        Run Connection Scan Algorithm.
-        Returns the sequence of connections forming the fastest path.
+        Run Profile Connection Scan Algorithm (pCSA).
+        Returns a list of Pareto-optimal initial connections leaving from the origin_stops.
         """
         if not origin_stops or not dest_stops:
-            return None
-
-        # Earliest arrival time at each stop
-        earliest_arrival: Dict[str, float] = {}
-        # The connection that got us to the stop
-        in_connection: Dict[str, Connection] = {}
-
-        MAX_TIME = float('inf')
-
-        # Initialize
-        for stop in self.static_manager.stops:
-            earliest_arrival[stop] = MAX_TIME
-
-        for origin in origin_stops:
-            earliest_arrival[origin] = start_time
+            return []
 
         end_time = start_time + max_window_seconds
+        MAX_TIME = float('inf')
 
-        # Find start index in sorted connections
-        # Binary search could be used, but sequential is fine for now
+        # Find the start index in the descending array
+        # We want connections that depart <= end_time
+        # Since it's descending, we find the first connection where c.dep_time <= end_time
         start_idx = 0
         for i, c in enumerate(self.connections):
-            if c.dep_time >= start_time:
+            if c.dep_time <= end_time:
                 start_idx = i
                 break
 
-        # Scan connections
+        # profiles[stop_id] = list of (departure_time, arrival_time at destination, Connection)
+        # Because we iterate backwards in time (descending dep_time), the profiles will be
+        # naturally sorted by dep_time descending as we append to them.
+        profiles: Dict[str, List[Tuple[int, float, Connection]]] = {stop: [] for stop in self.static_manager.stops}
+
+        # Earliest arrival at the destination for a given trip
+        trip_reach: Dict[str, float] = {}
+
+        # Scan connections backwards in time (forward through the descending array)
         for i in range(start_idx, len(self.connections)):
             c = self.connections[i]
 
-            # Stop if we exceed the time window
-            if c.dep_time > end_time:
+            # Stop if we drop below the start window
+            if c.dep_time < start_time:
                 break
 
-            # If we can reach the departure stop in time for this connection
-            # And it improves the arrival time at the destination stop
-            if earliest_arrival.get(c.dep_stop, MAX_TIME) <= c.dep_time and \
-               c.arr_time < earliest_arrival.get(c.arr_stop, MAX_TIME):
-                earliest_arrival[c.arr_stop] = c.arr_time
-                in_connection[c.arr_stop] = c
+            # t1: Arrival time if we stay on the current trip
+            t1 = trip_reach.get(c.trip_id, MAX_TIME)
+            if c.arr_stop in dest_stops:
+                t1 = min(t1, c.arr_time)
 
-        # Find the best destination stop
-        best_dest = None
-        best_arr_time = MAX_TIME
-        for dest in dest_stops:
-            if earliest_arrival.get(dest, MAX_TIME) < best_arr_time:
-                best_arr_time = earliest_arrival[dest]
-                best_dest = dest
+            # t2: Earliest arrival time if we transfer at c.arr_stop
+            # Since profiles[c.arr_stop] is sorted by dep_time descending (because we build it going backwards),
+            # we want the earliest arrival time among all profile entries where dep_time >= c.arr_time.
+            # A simple linear scan from the start of the list is O(K), where K is the profile size (usually small).
+            t2 = MAX_TIME
+            arr_profile = profiles.get(c.arr_stop, [])
+            for p_dep, p_arr, _ in arr_profile:
+                if p_dep >= c.arr_time:
+                    if p_arr < t2:
+                        t2 = p_arr
 
-        if not best_dest or best_arr_time == MAX_TIME:
-            return None
+            min_arr = min(t1, t2)
 
-        # Reconstruct path
-        path = []
-        curr = best_dest
-        while curr not in origin_stops:
-            conn = in_connection.get(curr)
-            if not conn:
-                break
-            path.append(conn)
-            curr = conn.dep_stop
+            # Update trip reach
+            if min_arr != MAX_TIME:
+                trip_reach[c.trip_id] = min_arr
 
-        return path[::-1]
+                # Check Pareto domination for c.dep_stop
+                # We want to add this to the profile if it dominates the existing entries.
+                # A new entry (c.dep_time, min_arr) dominates an existing (p_dep, p_arr) if:
+                # c.dep_time >= p_dep AND min_arr <= p_arr (strictly better in one)
+                # Since we iterate strictly backwards in dep_time, c.dep_time <= p_dep for all existing entries.
+                # Therefore, we can only add it if min_arr < p_arr of the *last added* (which has the smallest dep_time so far).
+                # Actually, the Pareto frontier means we keep it if min_arr is strictly less than the
+                # best arrival time we've seen so far for this stop (which, since dep_time is decreasing,
+                # is simply the arrival time of the last element added to the profile, if any).
+                dep_profile = profiles.get(c.dep_stop, [])
+                if not dep_profile or min_arr < dep_profile[-1][1]:
+                    dep_profile.append((c.dep_time, min_arr, c))
+
+        # Collect the Pareto-optimal first-leg connections from the origins
+        optimal_connections = []
+        for origin in origin_stops:
+            prof = profiles.get(origin, [])
+            for p_dep, p_arr, conn in prof:
+                optimal_connections.append(conn)
+
+        return optimal_connections
