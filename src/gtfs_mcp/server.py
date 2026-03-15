@@ -1,12 +1,13 @@
 import sys
 import logging
-from typing import Optional
+from typing import Optional, Tuple, Dict, Any
 from mcp.server.fastmcp import FastMCP
 
 from .config import load_config
 from .static_data import GTFSStaticManager
 from .realtime import GTFSRealtimeClient
 from .valhalla import ValhallaClient
+from .otp import OTPClient
 
 # Setup logging
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
@@ -18,7 +19,8 @@ static_manager = GTFSStaticManager(config.gtfs_static_url, config.gtfs_api_key)
 realtime_client = GTFSRealtimeClient(
     config.gtfs_vp_url, config.gtfs_tu_url, config.gtfs_alerts_url, config.gtfs_api_key
 )
-valhalla_client = ValhallaClient(config.valhalla_server_url)
+valhalla_client = ValhallaClient(config.valhalla_server_url) if config.routing_engines and "valhalla" in config.routing_engines and config.valhalla_server_url else None
+otp_client = OTPClient(config.otp_server_url) if config.routing_engines and "otp" in config.routing_engines and config.otp_server_url else None
 
 # Try loading static data synchronously on startup.
 # This can take a few seconds but ensures the server is ready when running.
@@ -29,6 +31,25 @@ except Exception as e:
 
 # Create the MCP server
 mcp = FastMCP("gtfs-mcp")
+
+def resolve_transit_stations(origin_lat: float, origin_lon: float, dest_lat: float, dest_lon: float) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Iterates through configured routing engines to find transit optimal stations."""
+    if not config.routing_engines:
+        return None, None
+
+    for engine in config.routing_engines:
+        if engine == "valhalla" and valhalla_client:
+            first, last = valhalla_client.get_transit_stations_for_route(origin_lat, origin_lon, dest_lat, dest_lon)
+            if first or last:
+                return first, last
+        elif engine == "otp" and otp_client:
+            first, last = otp_client.get_transit_stations_for_route(origin_lat, origin_lon, dest_lat, dest_lon)
+            if first or last:
+                return first, last
+        else:
+            logger.warning(f"Unknown routing engine configured: {engine}")
+
+    return None, None
 
 
 @mcp.tool()
@@ -59,40 +80,40 @@ def get_next_train(
     origin_stops = []
     dest_stops = []
 
-    # Check if we should use valhalla (if user supplied GPS for *either* origin or dest)
-    use_valhalla_for_origin = origin_lat is not None and origin_lon is not None and not origin_station_name
-    use_valhalla_for_dest = dest_lat is not None and dest_lon is not None and not dest_station_name
+    # Check if we should use transit routing (if user supplied GPS for *either* origin or dest)
+    use_routing_for_origin = origin_lat is not None and origin_lon is not None and not origin_station_name
+    use_routing_for_dest = dest_lat is not None and dest_lon is not None and not dest_station_name
 
-    if use_valhalla_for_origin or use_valhalla_for_dest:
-        # Default valhalla search locations to provided ones
+    if use_routing_for_origin or use_routing_for_dest:
+        # Default transit routing search locations to provided ones
         search_orig_lat = origin_lat if origin_lat is not None else 0.0
         search_orig_lon = origin_lon if origin_lon is not None else 0.0
         search_dest_lat = dest_lat if dest_lat is not None else 0.0
         search_dest_lon = dest_lon if dest_lon is not None else 0.0
 
-        # If one is missing, try to resolve it via station name to feed to Valhalla
-        if not use_valhalla_for_origin and origin_station_name:
+        # If one is missing, try to resolve it via station name to feed to the transit router
+        if not use_routing_for_origin and origin_station_name:
             stations = static_manager.get_station_by_name(origin_station_name)
             if stations:
                 search_orig_lat = stations[0]["stop_lat"]
                 search_orig_lon = stations[0]["stop_lon"]
-        if not use_valhalla_for_dest and dest_station_name:
+        if not use_routing_for_dest and dest_station_name:
             stations = static_manager.get_station_by_name(dest_station_name)
             if stations:
                 search_dest_lat = stations[0]["stop_lat"]
                 search_dest_lon = stations[0]["stop_lon"]
 
-        # Only query Valhalla if we have non-zero coordinates for both ends
+        # Only query transit router if we have non-zero coordinates for both ends
         if search_orig_lat != 0.0 and search_dest_lat != 0.0:
-            first, last = valhalla_client.get_transit_stations_for_route(search_orig_lat, search_orig_lon, search_dest_lat, search_dest_lon)
-            if first and use_valhalla_for_origin:
+            first, last = resolve_transit_stations(search_orig_lat, search_orig_lon, search_dest_lat, search_dest_lon)
+            if first and use_routing_for_origin:
                 lat = first.get("lat")
                 lon = first.get("lon")
                 if lat is not None and lon is not None:
                     closest = static_manager.get_closest_station(float(lat), float(lon))
                     if closest:
                         origin_stops = [closest]
-            if last and use_valhalla_for_dest:
+            if last and use_routing_for_dest:
                 lat = last.get("lat")
                 lon = last.get("lon")
                 if lat is not None and lon is not None:
@@ -100,7 +121,7 @@ def get_next_train(
                     if closest:
                         dest_stops = [closest]
 
-    # Fallback for origin if valhalla wasn't used or failed
+    # Fallback for origin if transit routing wasn't used or failed
     if not origin_stops:
         if origin_station_name:
             origin_stops = static_manager.get_station_by_name(origin_station_name)
@@ -109,7 +130,7 @@ def get_next_train(
             if closest:
                 origin_stops = [closest]
 
-    # Fallback for dest if valhalla wasn't used or failed
+    # Fallback for dest if transit routing wasn't used or failed
     if not dest_stops:
         if dest_station_name:
             dest_stops = static_manager.get_station_by_name(dest_station_name)

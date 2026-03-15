@@ -9,7 +9,7 @@ This MCP server provides intelligent tools to list transit stations by line, che
 - **Standard MCP Interface**: Exposes tools natively to Claude or other MCP-compatible clients.
 - **GTFS Static**: Parses GTFS static zips into memory on startup (handling `stops`, `routes`, `trips`, `stop_times`) to resolve human-readable station names to GTFS IDs.
 - **GTFS Realtime**: Uses `gtfs-realtime-bindings` to parse Protocol Buffer feeds for Trip Updates and Alerts.
-- **Valhalla Integration**: Takes GPS coordinates (origin/destination) and queries a local or remote Valhalla transit routing instance (`/route?costing=transit`) to identify the optimal starting and ending transit stops.
+- **Transit Routing Engines**: Takes GPS coordinates (origin/destination) and queries a routing engine like Valhalla (`/route?costing=transit`) or OpenTripPlanner (`/plan`) to identify the optimal starting and ending transit stops. The server supports configuring a fallback list of routing engines to ensure high availability.
 - **Dual Transport Modes**: Supports standard MCP `stdio` mode (for local LLM clients like Claude Desktop) and `sse` (HTTP Server-Sent Events) mode.
 
 ## Available Tools
@@ -25,7 +25,7 @@ The server exposes three primary tools to the LLM:
 - Python 3.12+
 - [`uv`](https://docs.astral.sh/uv/) (Recommended for dependency management)
 - A GTFS Realtime transit provider (API keys and endpoints)
-- (Optional) A [Valhalla routing server](https://github.com/valhalla/valhalla) with transit data loaded, running locally or remotely.
+- (Optional) A [Valhalla routing server](https://github.com/valhalla/valhalla) or [OpenTripPlanner server](https://github.com/opentripplanner/OpenTripPlanner) with transit data loaded, running locally or remotely.
 
 ## Installation
 
@@ -57,7 +57,11 @@ The server requires a `config.yaml` file in the root directory to know where to 
    gtfs_vp_url: "https://api.wmata.com/gtfs/rail-gtfsrt-vehiclepositions.pb"
    gtfs_tu_url: "https://api.wmata.com/gtfs/rail-gtfsrt-tripupdates.pb"
    gtfs_alerts_url: "https://api.wmata.com/gtfs/rail-gtfsrt-alerts.pb"
+   routing_engines:
+     - "valhalla"
+     - "otp"
    valhalla_server_url: "http://localhost:8002"
+   otp_server_url: "http://localhost:8080/otp/routers/default"
    ```
 
 *Note: The server uses the HTTP header `api_key: <YOUR_KEY>` when making requests. If your provider requires a different header format (like `Authorization: Bearer <KEY>`), you may need to adjust `src/gtfs_mcp/static_data.py` and `src/gtfs_mcp/realtime.py` accordingly.*
