@@ -4,12 +4,12 @@ from pydantic import Field
 
 class AppConfig(BaseSettings):
     gtfs_api_key: str = Field(default="")
-    gtfs_api_url: str = Field(default="https://api.wmata.com/gtfs")
+    gtfs_api_url: str = Field(default="https://api.example.com/gtfs")
 
-    wmata_static_url: str = Field(default="https://api.wmata.com/gtfs/rail-gtfs-static.zip")
-    wmata_vp_url: str = Field(default="https://api.wmata.com/gtfs/rail-gtfsrt-vehiclepositions.pb")
-    wmata_tu_url: str = Field(default="https://api.wmata.com/gtfs/rail-gtfsrt-tripupdates.pb")
-    wmata_alerts_url: str = Field(default="https://api.wmata.com/gtfs/rail-gtfsrt-alerts.pb")
+    gtfs_static_url: str = Field(default="https://api.example.com/gtfs/rail-gtfs-static.zip")
+    gtfs_vp_url: str = Field(default="https://api.example.com/gtfs/rail-gtfsrt-vehiclepositions.pb")
+    gtfs_tu_url: str = Field(default="https://api.example.com/gtfs/rail-gtfsrt-tripupdates.pb")
+    gtfs_alerts_url: str = Field(default="https://api.example.com/gtfs/rail-gtfsrt-alerts.pb")
 
     valhalla_server_url: str = Field(default="http://localhost:8002")
 

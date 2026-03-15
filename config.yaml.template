@@ -1,17 +1,17 @@
-# Configuration for WMATA GTFS Realtime MCP Server
-# WMATA APIs require the api_key as a header `api_key`
-gtfs_api_key: "YOUR_WMATA_API_KEY"
+# Configuration for GTFS Realtime MCP Server
+# Many GTFS APIs require an api_key as a header `api_key`
+gtfs_api_key: "YOUR_GTFS_API_KEY"
 
 # Fallback for GTFS base URL
-gtfs_api_url: "https://api.wmata.com/gtfs"
+gtfs_api_url: "https://api.example.com/gtfs"
 
 # GTFS Static Zip file
-wmata_static_url: "https://api.wmata.com/gtfs/rail-gtfs-static.zip"
+gtfs_static_url: "https://api.example.com/gtfs/rail-gtfs-static.zip"
 
 # GTFS Realtime Endpoints
-wmata_vp_url: "https://api.wmata.com/gtfs/rail-gtfsrt-vehiclepositions.pb"
-wmata_tu_url: "https://api.wmata.com/gtfs/rail-gtfsrt-tripupdates.pb"
-wmata_alerts_url: "https://api.wmata.com/gtfs/rail-gtfsrt-alerts.pb"
+gtfs_vp_url: "https://api.example.com/gtfs/rail-gtfsrt-vehiclepositions.pb"
+gtfs_tu_url: "https://api.example.com/gtfs/rail-gtfsrt-tripupdates.pb"
+gtfs_alerts_url: "https://api.example.com/gtfs/rail-gtfsrt-alerts.pb"
 
 # Valhalla Routing Engine Server
 valhalla_server_url: "http://localhost:8002"

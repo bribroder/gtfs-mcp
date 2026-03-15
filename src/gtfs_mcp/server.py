@@ -10,13 +10,13 @@ from .valhalla import ValhallaClient
 
 # Setup logging
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
-logger = logging.getLogger("wmata-mcp")
+logger = logging.getLogger("gtfs-mcp")
 
 # Initialize managers
 config = load_config()
-static_manager = GTFSStaticManager(config.wmata_static_url, config.gtfs_api_key)
+static_manager = GTFSStaticManager(config.gtfs_static_url, config.gtfs_api_key)
 realtime_client = GTFSRealtimeClient(
-    config.wmata_vp_url, config.wmata_tu_url, config.wmata_alerts_url, config.gtfs_api_key
+    config.gtfs_vp_url, config.gtfs_tu_url, config.gtfs_alerts_url, config.gtfs_api_key
 )
 valhalla_client = ValhallaClient(config.valhalla_server_url)
 
@@ -28,7 +28,7 @@ except Exception as e:
     logger.error(f"Failed to load static GTFS data: {e}")
 
 # Create the MCP server
-mcp = FastMCP("wmata-mcp")
+mcp = FastMCP("gtfs-mcp")
 
 
 @mcp.tool()
@@ -59,27 +59,49 @@ def get_next_train(
     origin_stops = []
     dest_stops = []
 
-    # 1. Use Valhalla if both origin and dest coords are provided but no names are provided
-    # We do this FIRST so we don't accidentally fall back to haversine distance before valhalla
-    if not origin_station_name and not dest_station_name and \
-       origin_lat is not None and origin_lon is not None and dest_lat is not None and dest_lon is not None:
-        first, last = valhalla_client.get_transit_stations_for_route(origin_lat, origin_lon, dest_lat, dest_lon)
-        if first:
-            lat = first.get("lat")
-            lon = first.get("lon")
-            if lat is not None and lon is not None:
-                closest = static_manager.get_closest_station(float(lat), float(lon))
-                if closest:
-                    origin_stops = [closest]
-        if last:
-            lat = last.get("lat")
-            lon = last.get("lon")
-            if lat is not None and lon is not None:
-                closest = static_manager.get_closest_station(float(lat), float(lon))
-                if closest:
-                    dest_stops = [closest]
-    else:
-        # Fallback to names or local haversine distance
+    # Check if we should use valhalla (if user supplied GPS for *either* origin or dest)
+    use_valhalla_for_origin = origin_lat is not None and origin_lon is not None and not origin_station_name
+    use_valhalla_for_dest = dest_lat is not None and dest_lon is not None and not dest_station_name
+
+    if use_valhalla_for_origin or use_valhalla_for_dest:
+        # Default valhalla search locations to provided ones
+        search_orig_lat = origin_lat if origin_lat is not None else 0.0
+        search_orig_lon = origin_lon if origin_lon is not None else 0.0
+        search_dest_lat = dest_lat if dest_lat is not None else 0.0
+        search_dest_lon = dest_lon if dest_lon is not None else 0.0
+
+        # If one is missing, try to resolve it via station name to feed to Valhalla
+        if not use_valhalla_for_origin and origin_station_name:
+            stations = static_manager.get_station_by_name(origin_station_name)
+            if stations:
+                search_orig_lat = stations[0]["stop_lat"]
+                search_orig_lon = stations[0]["stop_lon"]
+        if not use_valhalla_for_dest and dest_station_name:
+            stations = static_manager.get_station_by_name(dest_station_name)
+            if stations:
+                search_dest_lat = stations[0]["stop_lat"]
+                search_dest_lon = stations[0]["stop_lon"]
+
+        # Only query Valhalla if we have non-zero coordinates for both ends
+        if search_orig_lat != 0.0 and search_dest_lat != 0.0:
+            first, last = valhalla_client.get_transit_stations_for_route(search_orig_lat, search_orig_lon, search_dest_lat, search_dest_lon)
+            if first and use_valhalla_for_origin:
+                lat = first.get("lat")
+                lon = first.get("lon")
+                if lat is not None and lon is not None:
+                    closest = static_manager.get_closest_station(float(lat), float(lon))
+                    if closest:
+                        origin_stops = [closest]
+            if last and use_valhalla_for_dest:
+                lat = last.get("lat")
+                lon = last.get("lon")
+                if lat is not None and lon is not None:
+                    closest = static_manager.get_closest_station(float(lat), float(lon))
+                    if closest:
+                        dest_stops = [closest]
+
+    # Fallback for origin if valhalla wasn't used or failed
+    if not origin_stops:
         if origin_station_name:
             origin_stops = static_manager.get_station_by_name(origin_station_name)
         elif origin_lat is not None and origin_lon is not None:
@@ -87,6 +109,8 @@ def get_next_train(
             if closest:
                 origin_stops = [closest]
 
+    # Fallback for dest if valhalla wasn't used or failed
+    if not dest_stops:
         if dest_station_name:
             dest_stops = static_manager.get_station_by_name(dest_station_name)
         elif dest_lat is not None and dest_lon is not None:
@@ -98,6 +122,7 @@ def get_next_train(
         return "Could not resolve origin station. Please provide a valid station name or coordinates."
 
     origin_stop_ids = [s["stop_id"] for s in origin_stops]
+    origin_stop_ids = static_manager.get_all_child_stops(origin_stop_ids)
 
     try:
         # Fetch arrivals
@@ -111,7 +136,8 @@ def get_next_train(
 
         # Filter trains to only those heading towards the destination
         if dest_stops:
-            dest_stop_ids = {s["stop_id"] for s in dest_stops}
+            dest_stop_ids = [s["stop_id"] for s in dest_stops]
+            dest_stop_ids = set(static_manager.get_all_child_stops(dest_stop_ids))
 
             valid_arrivals = []
             for arr in arrivals:
@@ -134,13 +160,14 @@ def get_next_train(
                 origin_idx = -1
                 dest_idx = -1
                 for i, st in enumerate(trip_stops):
-                    if st["stop_id"] in origin_stop_ids:
-                        origin_idx = i
                     # Also handle parent stations if applicable
                     stop = static_manager.stops.get(st["stop_id"])
                     actual_stop_id = st["stop_id"]
                     if stop and stop.get("parent_station"):
                         actual_stop_id = stop["parent_station"]
+
+                    if actual_stop_id in origin_stop_ids or st["stop_id"] in origin_stop_ids:
+                        origin_idx = i
 
                     if actual_stop_id in dest_stop_ids or st["stop_id"] in dest_stop_ids:
                         dest_idx = i
@@ -191,6 +218,7 @@ def check_service_alerts(line_name: Optional[str] = None, station_name: Optional
     if station_name:
         stations = static_manager.get_station_by_name(station_name)
         stop_ids = [s["stop_id"] for s in stations]
+        stop_ids = static_manager.get_all_child_stops(stop_ids)
 
     if not target_route_id and not stop_ids:
         return "Please provide a valid line name or station name to check alerts for."
@@ -213,7 +241,7 @@ def check_service_alerts(line_name: Optional[str] = None, station_name: Optional
 
 def main():
     import argparse
-    parser = argparse.ArgumentParser(description="WMATA MCP Server")
+    parser = argparse.ArgumentParser(description="GTFS MCP Server")
     parser.add_argument("--transport", choices=["stdio", "sse"], default="stdio", help="Transport mode")
     parser.add_argument("--host", default="0.0.0.0", help="Host for SSE transport")
     parser.add_argument("--port", type=int, default=8000, help="Port for SSE transport")

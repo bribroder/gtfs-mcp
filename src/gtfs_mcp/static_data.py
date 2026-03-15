@@ -21,6 +21,7 @@ class GTFSStaticManager:
         # Mappings
         self.route_stops: Dict[str, Set[str]] = defaultdict(set)
         self.stop_name_to_ids: Dict[str, List[str]] = defaultdict(list)
+        self.parent_to_children: Dict[str, List[str]] = defaultdict(list)
 
     def load(self):
         print(f"Downloading GTFS static data from {self.static_url}...")
@@ -65,6 +66,10 @@ class GTFSStaticManager:
             # Only index parent stations and stops without parents
             if row.get("location_type") == "1" or not row.get("parent_station"):
                 self.stop_name_to_ids[row["stop_name"].lower()].append(stop_id)
+
+            # Map parent to children for realtime lookup
+            if row.get("parent_station"):
+                self.parent_to_children[row["parent_station"]].append(stop_id)
 
     def _parse_routes(self, z: zipfile.ZipFile):
         for row in self._parse_csv_file(z, "routes.txt"):
@@ -151,6 +156,14 @@ class GTFSStaticManager:
                 closest = stop
 
         return closest
+
+    def get_all_child_stops(self, stop_ids: List[str]) -> List[str]:
+        """Returns the original stop_ids plus any child stops if they are parent stations."""
+        all_stops = set(stop_ids)
+        for sid in stop_ids:
+            if sid in self.parent_to_children:
+                all_stops.update(self.parent_to_children[sid])
+        return list(all_stops)
 
     def _haversine(self, lat1: float, lon1: float, lat2: float, lon2: float) -> float:
         R = 6371  # Earth radius in km
