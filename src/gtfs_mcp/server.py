@@ -1,6 +1,8 @@
+import datetime
 import sys
 import logging
 from typing import Optional
+import dateparser
 from fastmcp import FastMCP
 
 from .config import load_config
@@ -101,7 +103,10 @@ def get_next_train(
             # Use pCSA to find the Pareto-optimal paths
             if csa_router:
                 start_time = csa_router.get_current_seconds()
-                optimal_connections = csa_router.plan_route_profile(set(origin_stop_ids), dest_stop_ids, start_time)
+                active_services = static_manager.get_active_services(datetime.date.today())
+                optimal_connections = csa_router.plan_route_profile(
+                    set(origin_stop_ids), dest_stop_ids, start_time, active_services=active_services
+                )
 
                 for conn in optimal_connections:
                     first_leg_trip = static_manager.trips.get(conn.trip_id)
@@ -190,6 +195,101 @@ def get_next_train(
     except Exception as e:
         logger.error(f"Error fetching realtime data: {e}", exc_info=True)
         return f"Error fetching realtime data: {str(e)}"
+
+@mcp.tool()
+def plan_trip(
+    origin_station_name: str,
+    dest_station_name: str,
+    date_time_str: str,
+    query_type: str = "depart_at"
+) -> str:
+    """
+    Plan a transit trip in the future using the scheduled GTFS timetable.
+    - origin_station_name: e.g. "Metro Center"
+    - dest_station_name: e.g. "Shady Grove"
+    - date_time_str: Human-readable date and time (e.g. "tomorrow at 8am", "2024-05-15 10:00")
+    - query_type: 'depart_at' (leave after this time) or 'arrive_by' (reach destination before this time)
+    """
+    if query_type not in ["depart_at", "arrive_by"]:
+        return "Invalid query_type. Must be 'depart_at' or 'arrive_by'."
+
+    if not csa_router:
+        return "Routing engine is not available."
+
+    origin_stops = static_manager.get_station_by_name(origin_station_name)
+    if not origin_stops:
+        return f"Could not find origin station matching '{origin_station_name}'."
+
+    dest_stops = static_manager.get_station_by_name(dest_station_name)
+    if not dest_stops:
+        return f"Could not find destination station matching '{dest_station_name}'."
+
+    # Parse date
+    dt = dateparser.parse(date_time_str)
+    if not dt:
+        return f"Could not understand the date/time '{date_time_str}'."
+
+    # GTFS uses seconds from midnight. If dt is past midnight (e.g., 1 AM),
+    # it might be considered part of the *previous* day's service schedule.
+    # For simplicity, we get the active services for the target day.
+    target_date = dt.date()
+    target_seconds = dt.hour * 3600 + dt.minute * 60 + dt.second
+
+    # Standard GTFS often extends to 25:00:00 (1am the next day) for night trips.
+    # So if time is very early morning, also consider it might be yesterday's schedule
+    active_services = static_manager.get_active_services(target_date)
+    if dt.hour < 3:
+        yesterday = target_date - datetime.timedelta(days=1)
+        active_services.update(static_manager.get_active_services(yesterday))
+        # Add 24h to target seconds if we are routing using yesterday's schedule
+        target_seconds += 24 * 3600
+
+    origin_stop_ids = set(static_manager.get_all_child_stops([s["stop_id"] for s in origin_stops]))
+    dest_stop_ids = set(static_manager.get_all_child_stops([s["stop_id"] for s in dest_stops]))
+
+    try:
+        journeys = csa_router.plan_trip(
+            origin_stops=origin_stop_ids,
+            dest_stops=dest_stop_ids,
+            target_time=target_seconds,
+            active_services=active_services,
+            query_type=query_type,
+            max_window_seconds=7200
+        )
+
+        if not journeys:
+            return "No valid itineraries found for that date/time between those stations."
+
+        def format_time(seconds: int) -> str:
+            h = (seconds // 3600) % 24
+            m = (seconds % 3600) // 60
+            ampm = "AM" if h < 12 else "PM"
+            h_12 = h % 12
+            if h_12 == 0:
+                h_12 = 12
+            return f"{h_12}:{m:02d} {ampm}"
+
+        result = [f"Top 3 itineraries for '{date_time_str}' ({query_type}):"]
+
+        for idx, journey in enumerate(journeys, 1):
+            result.append(f"\n--- Itinerary {idx} ---")
+            result.append(f"Departs: {format_time(journey.dep_time)} | Arrives: {format_time(journey.arr_time)}")
+
+            for leg in journey.legs:
+                dep_name = static_manager.stops.get(leg.dep_stop, {}).get("stop_name", leg.dep_stop)
+                arr_name = static_manager.stops.get(leg.arr_stop, {}).get("stop_name", leg.arr_stop)
+
+                result.append(
+                    f"  Ride {leg.route_name} Line towards {leg.headsign}:\n"
+                    f"    Board at {dep_name} ({format_time(leg.dep_time)})\n"
+                    f"    Alight at {arr_name} ({format_time(leg.arr_time)})"
+                )
+
+        return "\n".join(result)
+
+    except Exception as e:
+        logger.error(f"Error planning trip: {e}", exc_info=True)
+        return f"Error planning trip: {str(e)}"
 
 @mcp.tool()
 def check_service_alerts(line_name: Optional[str] = None, station_name: Optional[str] = None) -> str:

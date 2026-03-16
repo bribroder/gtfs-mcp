@@ -1,14 +1,33 @@
 import datetime
 from typing import Dict, List, Set, Tuple
 
+from dataclasses import dataclass
+
 class Connection:
-    __slots__ = ['dep_stop', 'arr_stop', 'dep_time', 'arr_time', 'trip_id']
-    def __init__(self, dep_stop: str, arr_stop: str, dep_time: int, arr_time: int, trip_id: str):
+    __slots__ = ['dep_stop', 'arr_stop', 'dep_time', 'arr_time', 'trip_id', 'service_id']
+    def __init__(self, dep_stop: str, arr_stop: str, dep_time: int, arr_time: int, trip_id: str, service_id: str):
         self.dep_stop = dep_stop
         self.arr_stop = arr_stop
         self.dep_time = dep_time
         self.arr_time = arr_time
         self.trip_id = trip_id
+        self.service_id = service_id
+
+@dataclass
+class JourneyLeg:
+    trip_id: str
+    route_name: str
+    headsign: str
+    dep_stop: str
+    arr_stop: str
+    dep_time: int
+    arr_time: int
+
+@dataclass
+class Journey:
+    legs: List[JourneyLeg]
+    dep_time: int
+    arr_time: int
 
 class CSA:
     def __init__(self, static_manager):
@@ -57,7 +76,8 @@ class CSA:
                 dep_time = self._parse_time(dep["departure_time"])
                 arr_time = self._parse_time(arr["arrival_time"])
 
-                conns.append(Connection(dep_stop, arr_stop, dep_time, arr_time, trip_id))
+                service_id = self.static_manager.trips.get(trip_id, {}).get("service_id", "")
+                conns.append(Connection(dep_stop, arr_stop, dep_time, arr_time, trip_id, service_id))
 
         # Sort descending by departure time for Profile CSA
         self.connections = sorted(conns, key=lambda c: c.dep_time, reverse=True)
@@ -67,7 +87,14 @@ class CSA:
         now = datetime.datetime.now()
         return now.hour * 3600 + now.minute * 60 + now.second
 
-    def plan_route_profile(self, origin_stops: Set[str], dest_stops: Set[str], start_time: int, max_window_seconds: int = 3600) -> List[Connection]:
+    def plan_route_profile(
+        self,
+        origin_stops: Set[str],
+        dest_stops: Set[str],
+        start_time: int,
+        max_window_seconds: int = 3600,
+        active_services: Set[str] = None
+    ) -> List[Connection]:
         """
         Run Profile Connection Scan Algorithm (pCSA).
         Returns a list of Pareto-optimal initial connections leaving from the origin_stops.
@@ -80,7 +107,6 @@ class CSA:
 
         # Find the start index in the descending array
         # We want connections that depart <= end_time
-        # Since it's descending, we find the first connection where c.dep_time <= end_time
         start_idx = 0
         for i, c in enumerate(self.connections):
             if c.dep_time <= end_time:
@@ -88,20 +114,19 @@ class CSA:
                 break
 
         # profiles[stop_id] = list of (departure_time, arrival_time at destination, Connection)
-        # Because we iterate backwards in time (descending dep_time), the profiles will be
-        # naturally sorted by dep_time descending as we append to them.
         profiles: Dict[str, List[Tuple[int, float, Connection]]] = {stop: [] for stop in self.static_manager.stops}
 
         # Earliest arrival at the destination for a given trip
         trip_reach: Dict[str, float] = {}
 
-        # Scan connections backwards in time (forward through the descending array)
         for i in range(start_idx, len(self.connections)):
             c = self.connections[i]
 
-            # Stop if we drop below the start window
             if c.dep_time < start_time:
                 break
+
+            if active_services and c.service_id not in active_services:
+                continue
 
             # t1: Arrival time if we stay on the current trip
             t1 = trip_reach.get(c.trip_id, MAX_TIME)
@@ -138,7 +163,6 @@ class CSA:
                 if not dep_profile or min_arr < dep_profile[-1][1]:
                     dep_profile.append((c.dep_time, min_arr, c))
 
-        # Collect the Pareto-optimal first-leg connections from the origins
         optimal_connections = []
         for origin in origin_stops:
             prof = profiles.get(origin, [])
@@ -146,3 +170,165 @@ class CSA:
                 optimal_connections.append(conn)
 
         return optimal_connections
+
+    def plan_trip(
+        self,
+        origin_stops: Set[str],
+        dest_stops: Set[str],
+        target_time: int,
+        active_services: Set[str],
+        query_type: str = "depart_at",
+        max_window_seconds: int = 7200,
+    ) -> List[Journey]:
+        """
+        Plans a trip, returning complete paths (Journeys).
+        query_type: 'depart_at' or 'arrive_by'.
+        """
+        if not origin_stops or not dest_stops:
+            return []
+
+        MAX_TIME = float('inf')
+
+        # Calculate time bounds
+        if query_type == "depart_at":
+            start_time = target_time
+            end_time = target_time + max_window_seconds
+        else:  # arrive_by
+            start_time = max(0, target_time - max_window_seconds)
+            end_time = target_time
+
+        # Find start index in the descending array (depart <= end_time)
+        start_idx = 0
+        for i, c in enumerate(self.connections):
+            if c.dep_time <= end_time:
+                start_idx = i
+                break
+
+        # profiles[stop_id] = list of (dep_time, arr_time, enter_connection, exit_connection)
+        # We store the enter and exit connection for the trip leg to trace paths later
+        profiles: Dict[str, List[Tuple[int, float, Connection, Connection]]] = {stop: [] for stop in self.static_manager.stops}
+
+        # trip_reach: trip_id -> (arrival_time, exit_connection)
+        trip_reach: Dict[str, Tuple[float, Connection]] = {}
+
+        for i in range(start_idx, len(self.connections)):
+            c = self.connections[i]
+
+            if c.dep_time < start_time:
+                break
+
+            if active_services and c.service_id not in active_services:
+                continue
+
+            # Check if this connection ends at a destination
+            t1 = MAX_TIME
+            exit_c1 = None
+            if c.arr_stop in dest_stops:
+                t1 = c.arr_time
+                exit_c1 = c
+
+            # Or if it continues on the same trip to a destination / transfer
+            if c.trip_id in trip_reach:
+                trip_arr, trip_exit = trip_reach[c.trip_id]
+                if trip_arr < t1:
+                    t1 = trip_arr
+                    exit_c1 = trip_exit
+
+            # t2: Earliest arrival time if we transfer at c.arr_stop
+            t2 = MAX_TIME
+            exit_c2 = None
+            arr_profile = profiles.get(c.arr_stop, [])
+            for p_dep, p_arr, p_enter_c, p_exit_c in arr_profile:
+                if p_dep >= c.arr_time:
+                    if p_arr < t2:
+                        t2 = p_arr
+                        exit_c2 = c # the exit for the current leg is c
+
+            min_arr = min(t1, t2)
+            exit_c = exit_c1 if min_arr == t1 else exit_c2
+
+            if min_arr != MAX_TIME and exit_c is not None:
+                trip_reach[c.trip_id] = (min_arr, exit_c)
+
+                dep_profile = profiles.get(c.dep_stop, [])
+                if not dep_profile or min_arr < dep_profile[-1][1]:
+                    dep_profile.append((c.dep_time, min_arr, c, exit_c))
+
+        # Extract Journeys
+        journeys = []
+        # For "arrive_by", we actually might want to pick the latest departures
+        # but the profile inherently stores pareto optimal (dep, arr) pairs.
+
+        all_options = []
+        for origin in origin_stops:
+            prof = profiles.get(origin, [])
+            for p_dep, p_arr, p_enter, p_exit in prof:
+                if query_type == "arrive_by" and p_arr > target_time:
+                    continue # Arrives too late
+                all_options.append((p_dep, p_arr, p_enter, p_exit, origin))
+
+        # Sort options based on query type
+        if query_type == "depart_at":
+            # Earliest arrival first, then latest departure
+            all_options.sort(key=lambda x: (x[1], -x[0]))
+        else: # arrive_by
+            # Latest departure first, then earliest arrival
+            all_options.sort(key=lambda x: (-x[0], x[1]))
+
+        # Helper to trace paths
+        def build_journey(dep_time, arr_time, enter_c, exit_c) -> Journey:
+            legs = []
+            curr_enter = enter_c
+            curr_exit = exit_c
+
+            while curr_enter:
+                # Build the leg
+                trip = self.static_manager.trips.get(curr_enter.trip_id, {})
+                route = self.static_manager.routes.get(trip.get("route_id", ""), {})
+
+                leg = JourneyLeg(
+                    trip_id=curr_enter.trip_id,
+                    route_name=route.get("route_short_name", route.get("route_long_name", "Unknown")),
+                    headsign=trip.get("trip_headsign", "Unknown"),
+                    dep_stop=curr_enter.dep_stop,
+                    arr_stop=curr_exit.arr_stop,
+                    dep_time=curr_enter.dep_time,
+                    arr_time=curr_exit.arr_time
+                )
+                legs.append(leg)
+
+                if curr_exit.arr_stop in dest_stops:
+                    break
+
+                # Find the next leg transfer
+                next_enter = None
+                next_exit = None
+                transfer_prof = profiles.get(curr_exit.arr_stop, [])
+                best_arr = MAX_TIME
+                for p_dep, p_arr, pe, px in transfer_prof:
+                    if p_dep >= curr_exit.arr_time and p_arr < best_arr:
+                        best_arr = p_arr
+                        next_enter = pe
+                        next_exit = px
+
+                curr_enter = next_enter
+                curr_exit = next_exit
+
+            return Journey(legs=legs, dep_time=dep_time, arr_time=arr_time)
+
+        # Build top Journeys
+        seen_signatures = set()
+        for dep, arr, enter_c, exit_c, _ in all_options:
+            journey = build_journey(dep, arr, enter_c, exit_c)
+            if not journey.legs:
+                continue
+
+            sig = tuple(leg.trip_id for leg in journey.legs)
+            if sig not in seen_signatures:
+                seen_signatures.add(sig)
+                journeys.append(journey)
+
+            if len(journeys) >= 3:
+                break
+
+        return journeys

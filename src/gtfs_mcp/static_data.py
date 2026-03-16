@@ -1,4 +1,5 @@
 import csv
+import datetime
 import io
 import math
 import zipfile
@@ -17,6 +18,8 @@ class GTFSStaticManager:
         self.routes: Dict[str, Dict] = {}
         self.trips: Dict[str, Dict] = {}
         self.stop_times: List[Dict] = []
+        self.calendar: Dict[str, Dict] = {}
+        self.calendar_dates: Dict[str, List[Dict]] = defaultdict(list)
 
         # Mappings
         self.route_stops: Dict[str, Set[str]] = defaultdict(set)
@@ -39,6 +42,8 @@ class GTFSStaticManager:
             self._parse_stops(z)
             self._parse_trips(z)
             self._parse_stop_times(z)
+            self._parse_calendar(z)
+            self._parse_calendar_dates(z)
 
         self._build_indexes()
         print(f"Loaded {len(self.stops)} stops, {len(self.routes)} routes.")
@@ -92,6 +97,29 @@ class GTFSStaticManager:
 
     def _parse_stop_times(self, z: zipfile.ZipFile):
         self.stop_times = self._parse_csv_file(z, "stop_times.txt")
+
+    def _parse_calendar(self, z: zipfile.ZipFile):
+        for row in self._parse_csv_file(z, "calendar.txt"):
+            self.calendar[row["service_id"]] = {
+                "service_id": row["service_id"],
+                "monday": row["monday"],
+                "tuesday": row["tuesday"],
+                "wednesday": row["wednesday"],
+                "thursday": row["thursday"],
+                "friday": row["friday"],
+                "saturday": row["saturday"],
+                "sunday": row["sunday"],
+                "start_date": row["start_date"],
+                "end_date": row["end_date"],
+            }
+
+    def _parse_calendar_dates(self, z: zipfile.ZipFile):
+        for row in self._parse_csv_file(z, "calendar_dates.txt"):
+            self.calendar_dates[row["service_id"]].append({
+                "service_id": row["service_id"],
+                "date": row["date"],
+                "exception_type": row["exception_type"],  # 1 = added, 2 = removed
+            })
 
     def _build_indexes(self):
         for st in self.stop_times:
@@ -174,3 +202,29 @@ class GTFSStaticManager:
             math.sin(dlon/2) * math.sin(dlon/2)
         c = 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
         return R * c
+
+    def get_active_services(self, target_date: datetime.date) -> Set[str]:
+        """Returns the set of service_ids active on the target date."""
+        active_services = set()
+        date_str = target_date.strftime("%Y%m%d")
+        day_of_week = target_date.strftime("%A").lower()  # e.g. "monday"
+
+        # Check regular calendar
+        for service_id, cal in self.calendar.items():
+            start_date = cal["start_date"]
+            end_date = cal["end_date"]
+
+            if start_date <= date_str <= end_date:
+                if cal[day_of_week] == "1":
+                    active_services.add(service_id)
+
+        # Check calendar_dates (exceptions)
+        for service_id, exceptions in self.calendar_dates.items():
+            for exception in exceptions:
+                if exception["date"] == date_str:
+                    if exception["exception_type"] == "1":  # Added
+                        active_services.add(service_id)
+                    elif exception["exception_type"] == "2":  # Removed
+                        active_services.discard(service_id)
+
+        return active_services
