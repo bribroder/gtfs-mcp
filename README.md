@@ -14,11 +14,12 @@ This MCP server provides intelligent tools to list transit stations by line, che
 
 ## Available Tools
 
-The server exposes three primary tools to the LLM:
+The server exposes four primary tools to the LLM:
 
 1. `list_stations_by_line(line_name)`: Returns all station names for a given rail line (e.g., 'Red', 'Blue').
 2. `get_next_train(...)`: Given origin and destination station names *or* GPS coordinates (latitude/longitude), it resolves the best stations (falling back to Haversine distance), runs an optimal transit search, and returns the next 5 upcoming train arrivals. It automatically filters out trains that are not heading in the direction of the destination.
-3. `check_service_alerts(...)`: Takes a rail line name or station name and checks the GTFS Realtime Alerts feed to see if any service disruptions apply.
+3. `plan_trip(...)`: Plan a scheduled transit trip in the future. Pass origin and destination station names along with a natural-language date/time (like "tomorrow at 8am"). It parses GTFS regular schedules (`calendar.txt`) and holiday exceptions (`calendar_dates.txt`) to route and output the top 3 optimal multi-leg itineraries using either "depart_at" or "arrive_by" logic.
+4. `check_service_alerts(...)`: Takes a rail line name or station name and checks the GTFS Realtime Alerts feed to see if any service disruptions apply.
 
 ## Prerequisites
 
